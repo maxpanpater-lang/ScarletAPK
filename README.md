@@ -1,36 +1,22 @@
-# Scarlett Recorder
+# Scarlett Studio
 
-Android recording app for USB-C Scarlett interfaces, including the Focusrite Scarlett Solo 3rd Gen.
+Android recorder and four-track looper for class-compliant USB audio interfaces such as the Focusrite Scarlett Solo (3rd Gen). Kotlin and Jetpack Compose, Android 10+.
 
-## Features
+- 48 kHz / PCM16 WAV: stereo, input 1, input 2 or separate mono files.
+- USB monitoring is optional. Monitor tone and compression never affect the WAV.
+- Foreground recording with a stop action; unfinished WAVs are not listed as completed takes.
+- Four live loop pads, overdub, per-track gain/mute/solo, click and master volume.
+- Play, share, save a copy or export a WAV as MP3. The original WAV is retained.
+- Effects and mixer are separate: Effects processes recorder monitoring, Mixer controls looper playback.
 
-- USB audio detection for class-compliant interfaces
-- Stereo, mono input 1, mono input 2, and separate mono files
-- WAV recording with MP3 export
-- Background recording with a foreground notification
-- USB monitoring with EQ and compressor
-- Live input meters and recording time
-- Playback, sharing, and export of recordings
-- Looper with loop capture, playback, overdub, clear, BPM, and count-in controls
-- Separate Recorder, Looper, Mixer, Effects, and Recordings pages
+## Build and verification
 
-## MP3 export
-
-The original recording is always stored as lossless WAV. MP3 is created during export with the bundled Jump3r encoder. WAV remains available if an export fails.
-
-## Audio routing
-
-The app selects the connected USB input and output through Android's audio device routing. The actual channel mapping and monitoring latency must be verified with the connected Scarlett hardware.
-
-## Development
-
-The project uses Android Studio, Gradle, Kotlin, and Jetpack Compose. GitHub Actions builds a debug APK from the `main` branch.
-
-## Build
+Install JDK 17, Android SDK 35 and Gradle 8.9, then run:
 
 ```bash
-./gradlew :app:assembleDebug
+gradle :app:assembleDebug :app:testDebugUnitTest
 ```
 
-The generated APK is located at `app/build/outputs/apk/debug/app-debug.apk`.
+Add `-PscarlettParallelPreview=true` to build a standalone preview that installs alongside the original app. It has a separate recordings library. Do not uninstall the original app to install a build signed with a different key; back up recordings first if migrating.
 
+USB route, hardware channel mapping, monitoring latency and recording with the screen locked need a device check with a physical Scarlett interface. A passing emulator launch does not validate those behaviors.

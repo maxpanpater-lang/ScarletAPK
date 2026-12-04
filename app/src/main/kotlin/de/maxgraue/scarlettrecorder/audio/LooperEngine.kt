@@ -1,5 +1,9 @@
 package de.maxgraue.scarlettrecorder.audio
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -8,138 +12,178 @@ import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 
-enum class LooperState { IDLE, RECORDING, PLAYING, OVERDUBBING }
-
-class LooperEngine(private val sampleRate: Int = 48_000) {
-    val state = MutableStateFlow(LooperState.IDLE)
-    val loopSeconds = MutableStateFlow(0f)
-    val loopProgress = MutableStateFlow(0f)
+data class LoopSlot(val state: LoopTrackState = LoopTrackState.EMPTY, val seconds: Float = 0f)
+class LooperEngine(private val rate: Int = 48_000) {
+    val slots = MutableStateFlow(List(4) { LoopSlot() })
+    val progress = MutableStateFlow(0f)
     val error = MutableStateFlow("")
+    val active = MutableStateFlow(false)
     val mixer = MultiTrackLooper(4)
+    private val controls = Any()
     private val running = AtomicBoolean(false)
-    private var thread: Thread? = null
-    private var input: AudioRecord? = null
-    @Volatile private var activeSlot = 0
-    @Volatile var metronomeEnabled = false
+    @Volatile private var thread: Thread? = null
+    @Volatile private var input: AudioRecord? = null
+    @Volatile private var output: AudioTrack? = null
     @Volatile var bpm = 120f
+    @Volatile var metronomeEnabled = false
+    private var recordingSlot: Int? = null
+    private var recordingOrigin = 0
+    private var overdubSlot: Int? = null
 
-    fun start(device: AudioDeviceInfo, output: AudioDeviceInfo, slot: Int = activeSlot): Boolean {
-        if (slot !in mixer.tracks.indices) return false
-        activeSlot = slot
-        mixer.tracks[slot].beginRecording()
-        state.value = LooperState.RECORDING
-        if (running.get()) return true
+    private fun publish() {
+        slots.value = mixer.tracks.map { LoopSlot(it.state, it.sampleCount / (rate * 2f)) }
+    }
 
-        val size = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-        if (size <= 0) return false
-        val recorder = AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, size * 2)
-        if (recorder.state != AudioRecord.STATE_INITIALIZED || !recorder.setPreferredDevice(device)) {
-            recorder.release()
-            return false
-        }
-        val track = AudioTrack.Builder()
-            .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-            .setBufferSizeInBytes(size * 2)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
-        if (!track.setPreferredDevice(output)) {
-            recorder.release()
-            track.release()
-            return false
-        }
-        input = recorder
-        running.set(true)
-        recorder.startRecording()
-        track.play()
-        thread = Thread({
-            val buffer = ShortArray(size)
-            val outputBuffer = ShortArray(size)
-            var metronomeSample = 0L
-            try {
-                while (running.get()) {
-                    val n = recorder.read(buffer, 0, buffer.size)
-                    if (n <= 0) break
-                    val selected = mixer.tracks[activeSlot]
-                    if (selected.state == LoopTrackState.RECORDING) selected.append(buffer, n)
-                    java.util.Arrays.fill(outputBuffer, 0, n, 0.toShort())
-                    val overdub = if (state.value == LooperState.OVERDUBBING) activeSlot else null
-                    val mixed = mixer.mix(buffer, n, overdub)
-                    mixed.copyInto(outputBuffer, 0, 0, n)
-                    if (metronomeEnabled) {
-                        val beatLength = (sampleRate * 60f / bpm.coerceIn(40f, 220f)).toLong().coerceAtLeast(1)
-                        for (i in 0 until n) {
-                            val beatPosition = metronomeSample % beatLength
-                            if (beatPosition < sampleRate / 180) {
-                                val beatNumber = (metronomeSample / beatLength) % 4
-                                val envelope = 1f - beatPosition.toFloat() / (sampleRate / 180f)
-                                val clickLevel = if (beatNumber == 0L) 12000f else 7500f
-                                val click = (envelope * clickLevel).toInt()
-                                outputBuffer[i] = (outputBuffer[i].toInt() + click).coerceAtMost(32767).toShort()
-                            }
-                            metronomeSample++
-                        }
+    fun tap(context: Context, slot: Int, device: AudioDeviceInfo?, target: AudioDeviceInfo?) {
+        check(slot in mixer.tracks.indices)
+        synchronized(controls) {
+            val track = mixer.tracks[slot]
+            when (track.state) {
+                LoopTrackState.EMPTY -> {
+                    check(recordingSlot == null) { "Finish the current loop first" }
+                    if (!running.get()) {
+                        require(device != null && target != null) { "Connect USB audio input and output first" }
+                        startAudio(context, device, target)
                     }
-                    track.write(outputBuffer, 0, n, AudioTrack.WRITE_BLOCKING)
-                    val current = mixer.tracks[activeSlot]
-                    loopSeconds.value = current.samples.size.toFloat() / (sampleRate * 2)
-                    loopProgress.value = if (current.samples.isNotEmpty()) current.position.toFloat() / current.samples.size else 0f
+                    recordingOrigin = mixer.transportPosition
+                    track.beginRecording()
+                    recordingSlot = slot
                 }
-            } catch (failure: Exception) {
-                error.value = failure.message ?: "Looper error"
-            } finally {
-                runCatching { recorder.stop() }
-                recorder.release()
-                runCatching { track.stop() }
-                track.release()
-                running.set(false)
-                state.value = LooperState.IDLE
+                LoopTrackState.RECORDING -> finish(slot)
+                LoopTrackState.PLAYING, LoopTrackState.OVERDUBBING -> {
+                    if (!running.get()) {
+                        require(device != null && target != null) { "Connect USB audio input and output first" }
+                        startAudio(context, device, target)
+                    }
+                }
             }
-        }, "scarlett-multilooper")
-        thread!!.start()
-        return true
+            publish()
+        }
     }
 
-    fun finishLoop(slot: Int = activeSlot) {
-        if (slot !in mixer.tracks.indices) return
-        activeSlot = slot
+    fun finish(slot: Int) = synchronized(controls) {
+        if (recordingSlot == slot) {
+            val track = mixer.tracks[slot]
+            track.finishRecording()
+            recordingSlot = null
+            if (track.sampleCount > 0) {
+                if (mixer.masterLength == 0) {
+                    mixer.masterLength = AudioTiming.quantizedSamples(track.sampleCount, rate, bpm, 2)
+                    mixer.transportPosition = 0
+                }
+                track.resizeTo(mixer.masterLength)
+                track.rotateTo(recordingOrigin)
+            }
+            publish()
+        }
+    }
+
+    fun overdub(slot: Int) = synchronized(controls) {
         val track = mixer.tracks[slot]
-        track.finishRecording()
-        if (track.samples.isNotEmpty()) {
-            if (mixer.masterLength == 0) {
-                val beat = (sampleRate * 60f / bpm.coerceIn(40f, 220f)).toInt().coerceAtLeast(1)
-                val bar = beat * 4
-                mixer.masterLength = ((track.samples.size + bar / 2) / bar * bar).coerceAtLeast(bar)
-            }
-            track.resizeTo(mixer.masterLength)
-            mixer.alignTrack(slot)
+        if (running.get() && (track.state == LoopTrackState.PLAYING || track.state == LoopTrackState.OVERDUBBING)) {
+            if (overdubSlot != null && overdubSlot != slot) mixer.tracks[overdubSlot!!].toggleOverdub()
+            track.toggleOverdub()
+            overdubSlot = if (track.state == LoopTrackState.OVERDUBBING) slot else null
+            publish()
         }
-        state.value = if (track.samples.isNotEmpty()) LooperState.PLAYING else LooperState.IDLE
     }
 
-    fun toggleOverdub(slot: Int = activeSlot) {
-        if (slot !in mixer.tracks.indices) return
-        activeSlot = slot
-        mixer.tracks[slot].toggleOverdub()
-        state.value = if (mixer.tracks[slot].state == LoopTrackState.OVERDUBBING) LooperState.OVERDUBBING else LooperState.PLAYING
-    }
-
-    fun clear(slot: Int = activeSlot) {
-        if (slot !in mixer.tracks.indices) return
+    fun clear(slot: Int) = synchronized(controls) {
         mixer.tracks[slot].clear()
-        if (mixer.tracks.none { it.samples.isNotEmpty() }) mixer.masterLength = 0
-        if (slot == activeSlot) {
-            loopSeconds.value = 0f
-            loopProgress.value = 0f
-            state.value = if (running.get()) LooperState.PLAYING else LooperState.IDLE
+        if (recordingSlot == slot) recordingSlot = null
+        if (overdubSlot == slot) overdubSlot = null
+        if (mixer.tracks.all { it.sampleCount == 0 } && recordingSlot == null) {
+            mixer.masterLength = 0; mixer.transportPosition = 0
         }
+        publish()
+    }
+
+    fun clearAll() = synchronized(controls) {
+        mixer.clearAll(); recordingSlot = null; overdubSlot = null; publish()
     }
 
     fun stop() {
         running.set(false)
-        runCatching { input?.stop() }
-        thread?.join(1500)
-        thread = null
-        input = null
-        state.value = LooperState.IDLE
+        // Unblock a pending read/write without joining on the UI thread.
+        Thread({
+            runCatching { input?.stop() }
+            runCatching { output?.pause() }
+        }, "scarlett-looper-stop").start()
+    }
+
+    private fun startAudio(context: Context, device: AudioDeviceInfo, target: AudioDeviceInfo) {
+        check(thread?.isAlive != true) { "Looper is stopping; try again shortly" }
+        val mask = AudioFormat.CHANNEL_IN_STEREO
+        val size = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        check(size > 0) { "USB stereo format not supported" }
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Allow microphone access first")
+        }
+        val record = AudioRecord(MediaRecorder.AudioSource.DEFAULT, rate, mask, AudioFormat.ENCODING_PCM_16BIT, size * 2)
+        var pending: AudioTrack? = null
+        try {
+            check(record.state == AudioRecord.STATE_INITIALIZED && record.setPreferredDevice(device)) { "USB input unavailable" }
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                .setBufferSizeInBytes(maxOf(size * 2, AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)))
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build().also { pending = it }
+            check(track.setPreferredDevice(target)) { "USB output unavailable" }
+            record.startRecording()
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "USB capture could not start" }
+            track.play()
+            input = record; output = track; error.value = ""; active.value = true; running.set(true)
+            thread = Thread({
+                val length = (size / 4).coerceIn(240, 2048) * 2
+                val pcm = ShortArray(length); val out = ShortArray(length); val sum = IntArray(length)
+                val click = StereoClick(rate)
+                var lastRoute = System.nanoTime()
+                var blocks = 0
+                try {
+                    while (running.get()) {
+                        val n = record.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
+                        if (!running.get()) break
+                        check(n > 0 && n % 2 == 0) { "USB capture interrupted" }
+                        val inRoute = record.routedDevice
+                        val outRoute = track.routedDevice
+                        if (inRoute == null || outRoute == null) {
+                            check(System.nanoTime() - lastRoute < 1_000_000_000L) { "USB route lost" }
+                            java.util.Arrays.fill(out, 0, n, 0.toShort())
+                            check(track.write(out, 0, n, AudioTrack.WRITE_NON_BLOCKING) >= 0) { "USB output interrupted" }
+                            continue
+                        }
+                        check(inRoute.id == device.id && outRoute.id == target.id) { "USB audio disconnected" }
+                        lastRoute = System.nanoTime()
+                        synchronized(controls) {
+                            recordingSlot?.let { mixer.tracks[it].append(pcm, n) }
+                            mixer.mixInto(pcm, out, sum, n, overdubSlot)
+                            if (++blocks % 8 == 0) {
+                                publish()
+                                progress.value = if (mixer.masterLength > 0) mixer.transportPosition / mixer.masterLength.toFloat() else 0f
+                            }
+                        }
+                        if (metronomeEnabled) click.mix(out, n, bpm)
+                        val result = track.write(out, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+                        if (running.get()) check(result >= 0) { "USB output interrupted" }
+                    }
+                } catch (failure: Exception) {
+                    if (running.get()) error.value = failure.message ?: "Looper stopped unexpectedly"
+                } finally {
+                    runCatching { record.stop() }; runCatching { track.stop() }
+                    runCatching { record.release() }; runCatching { track.release() }
+                    synchronized(controls) {
+                        recordingSlot?.let { finish(it) }
+                        overdubSlot?.let { mixer.tracks[it].toggleOverdub() }; overdubSlot = null
+                        input = null; output = null; running.set(false); active.value = false; publish()
+                    }
+                }
+            }, "scarlett-looper").also { it.start() }
+        } catch (failure: Exception) {
+            running.set(false); active.value = false
+            runCatching { record.stop() }; runCatching { record.release() }; runCatching { pending?.release() }
+            input = null; output = null
+            throw failure
+        }
     }
 }

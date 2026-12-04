@@ -1,30 +1,27 @@
 package de.maxgraue.scarlettrecorder.audio
 
-class MultiTrackLooper(private val trackCount: Int = 4) {
+class MultiTrackLooper(trackCount: Int = 4) {
     val tracks: List<LoopTrack> = List(trackCount) { LoopTrack() }
-    var masterVolume: Float = 1f
+    @Volatile var masterVolume: Float = 1f
     @Volatile var transportPosition: Int = 0
     @Volatile var masterLength: Int = 0
 
-    fun mix(input: ShortArray, count: Int, overdubTrack: Int? = null): ShortArray {
-        val output = ShortArray(count)
-        val hasSolo = tracks.any { it.solo && it.samples.isNotEmpty() }
+    @Synchronized fun mixInto(input: ShortArray, output: ShortArray, sum: IntArray, count: Int, overdubTrack: Int? = null) {
+        java.util.Arrays.fill(sum, 0, count, 0)
+        val hasSolo = tracks.any { it.solo && it.sampleCount > 0 }
+        val position = transportPosition
         tracks.forEachIndexed { index, track ->
-            if (track.samples.isNotEmpty()) track.alignTo(transportPosition)
-            if (!hasSolo || track.solo) {
-                val overdub = overdubTrack == index
-                track.mixInto(output, input, count, overdub)
-            }
+            track.mixInto(sum, input, count, position, overdubTrack == index, !hasSolo || track.solo)
         }
-        if (masterVolume != 1f) {
-            for (i in output.indices) output[i] = (output[i] * masterVolume)
-                .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-        }
-        if (masterLength > 0) transportPosition = (transportPosition + count) % masterLength
-        return output
+        val gain = masterVolume
+        for (i in 0 until count) output[i] = (sum[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+        if (masterLength > 0) transportPosition = (position + count) % masterLength
     }
 
-    fun alignTrack(index: Int) { tracks.getOrNull(index)?.alignTo(transportPosition) }
+    fun mix(input: ShortArray, count: Int, overdubTrack: Int? = null): ShortArray =
+        ShortArray(count).also { mixInto(input, it, IntArray(count), count, overdubTrack) }
 
-    fun clearAll() { tracks.forEach { it.clear() }; transportPosition = 0; masterLength = 0 }
+    @Synchronized fun clearAll() {
+        tracks.forEach { it.clear() }; transportPosition = 0; masterLength = 0
+    }
 }

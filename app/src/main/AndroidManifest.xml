@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <application android:theme="@style/Theme.ScarlettRecorder" android:label="Scarlett Recorder" android:allowBackup="true">
+    <application android:theme="@style/Theme.ScarlettRecorder" android:label="${appLabel}" android:icon="@drawable/studio_icon" android:allowBackup="true">
         <service android:name=".RecordingService" android:exported="false" android:foregroundServiceType="microphone" />
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/share_paths" />

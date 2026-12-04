@@ -1,352 +1,496 @@
 package de.maxgraue.scarlettrecorder
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Bundle
 import android.media.AudioManager
-import android.media.AudioDeviceInfo
+import android.media.MediaPlayer
+import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import de.maxgraue.scarlettrecorder.audio.UsbAudioManager
-import de.maxgraue.scarlettrecorder.audio.AudioRecorder
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import de.maxgraue.scarlettrecorder.audio.*
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
-import android.media.MediaPlayer
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import de.maxgraue.scarlettrecorder.audio.Mp3Exporter
-import de.maxgraue.scarlettrecorder.audio.LooperEngine
-import de.maxgraue.scarlettrecorder.audio.LooperState
-
-private val Bg = Color(0xFFF4F5F7)
-private val Card = Color(0xFFFFFFFF)
-private val DarkBg = Color(0xFF101114)
-private val DarkCard = Color(0xFF1B1D22)
-private val Scarlett = Color(0xFFE3222E)
 
 class MainActivity : ComponentActivity() {
-    private lateinit var usbAudio: UsbAudioManager
-    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+    private lateinit var usb: UsbAudioManager
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        permissions.launch(if (android.os.Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS) else arrayOf(Manifest.permission.RECORD_AUDIO))
-        usbAudio = UsbAudioManager(this)
-        usbAudio.start()
-        setContent { ScarlettRecorderApp(usbAudio) }
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
+        usb = UsbAudioManager(this).apply { start() }
+        setContent { ScarlettRecorderApp(usb) }
     }
-    override fun onDestroy() { usbAudio.stop(); super.onDestroy() }
+    override fun onDestroy() { usb.stop(); super.onDestroy() }
 }
 
-@Composable fun ScarlettRecorderApp(usbAudio: UsbAudioManager) {
+@Composable private fun ScarlettRecorderApp(usb: UsbAudioManager) {
     val context = LocalContext.current
     val recorder = RecordingService.recorder
+    val scope = rememberCoroutineScope()
     val looper = remember { LooperEngine() }
     DisposableEffect(looper) { onDispose { looper.stop() } }
+    val device by usb.device.collectAsState()
     val recording by RecordingService.recordingActive.collectAsState()
-    val monitoringActive by RecordingService.monitoringActive.collectAsState()
-    var page by remember { mutableStateOf("Recorder") }
-    var mode by remember { mutableStateOf("Stereo") }
-    var monitoring by remember { mutableStateOf(false) }
-    var recorderMetronome by remember { mutableStateOf(recorder.metronomeEnabled) }
-    var recorderBpm by remember { mutableStateOf(120f) }
-    var themeMode by remember { mutableStateOf(0) } // 0 system, 1 light, 2 dark
-    var showRecordings by remember { mutableStateOf(false) }
-    val exportScope = rememberCoroutineScope()
-    var exporting by remember { mutableStateOf(false) }
-    var exportMessage by remember { mutableStateOf("") }
-    var revision by remember { mutableStateOf(0) }
-    val player = remember { MediaPlayer() }
-    DisposableEffect(player) { onDispose { player.release() } }
-    if (showRecordings) {
-        val folder = context.getExternalFilesDir("recordings") ?: context.filesDir
-        val files = remember(revision, showRecordings) { folder.listFiles()?.filter { it.extension in listOf("wav", "mp3") }?.sortedByDescending { it.lastModified() }.orEmpty() }
-        AlertDialog(onDismissRequest = { player.reset(); showRecordings = false },
-            title = { Text("Recordings") },
-            text = {
-                LazyColumn {
-                    item { Text(if (exporting) "Exporting MP3 …" else exportMessage) }
-                    items(files) { file ->
-                        TextButton(onClick = {
-                            runCatching {
-                                player.reset()
-                                player.setDataSource(file.absolutePath)
-                                player.prepare()
-                                player.start()
-                            }.onFailure { recorder.error.value = "Playback failed" }
-                        }) { Text(file.name + " · " + file.length() / 1024 + " KB") }
-                        TextButton(onClick = {
-                            val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", file)
-                            val share = android.content.Intent(android.content.Intent.ACTION_SEND)
-                                .setType(if (file.extension == "mp3") "audio/mpeg" else "audio/wav")
-                                .putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            context.startActivity(android.content.Intent.createChooser(share, "Share recording"))
-                        }) { Text("Share") }
-                        if (file.extension == "wav") TextButton(enabled = !exporting, onClick = {
-                            exporting = true
-                            exportScope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    Mp3Exporter.export(file, File(file.parentFile, file.nameWithoutExtension + "-${System.currentTimeMillis()}.mp3"))
-                                }
-                                exportMessage = result.fold({ "MP3 saved · 192 kbps" }, { "MP3 export failed: ${it.message}" })
-                                revision++
-                                exporting = false
-                            }
-                        }) { Text("Export as MP3") }
-                    }
-                }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { context.startActivity(android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE)) }) { Text("Open folder") }
-                    TextButton(onClick = { player.reset(); showRecordings = false }) { Text("Close") }
-                }
-            })
-    }
+    val monitorOnly by RecordingService.monitoringActive.collectAsState()
+    val monitorOn by recorder.monitorEnabled.collectAsState()
+    val busy by RecordingService.busy.collectAsState()
+    val loopActive by looper.active.collectAsState()
     val levels by recorder.levels.collectAsState()
     val seconds by recorder.elapsedSeconds.collectAsState()
-    val audioError by recorder.error.collectAsState()
-    val dark = when (themeMode) { 1 -> false; 2 -> true; else -> isSystemInDarkTheme() }
-    val colors = if (dark) darkColorScheme(primary = Scarlett, background = DarkBg, surface = DarkCard) else lightColorScheme(primary = Scarlett, background = Bg, surface = Card)
-    MaterialTheme(colorScheme = colors) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            bottomBar = {
-                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                    listOf("Recorder", "Looper", "Mixer", "Effects", "Recordings").forEach { item ->
-                        NavigationBarItem(
-                            selected = page == item,
-                            onClick = { page = item },
-                            icon = { Text(item.take(1), fontWeight = FontWeight.Bold) },
-                            label = { Text(item, fontSize = 10.sp) }
-                        )
-                    }
+    val error by recorder.error.collectAsState()
+    val notice by recorder.notice.collectAsState()
+    var page by rememberSaveable { mutableStateOf("Record") }
+    var mode by rememberSaveable { mutableStateOf("Stereo") }
+    var loopBusy by remember { mutableStateOf(false) }
+    var uiMessage by remember { mutableStateOf("") }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        uiMessage = if (allowed) "Microphone ready. Tap again to start." else "Microphone access is required. You can enable it in Android Settings."
+    }
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (!allowed) uiMessage = "Notification permission is off. You can still stop from the app."
+    }
+    fun hasMic(): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return true
+        permission.launch(Manifest.permission.RECORD_AUDIO)
+        return false
+    }
+    fun command(action: String, monitor: Boolean = false) {
+        if (action != RecordingService.STOP && !hasMic()) return
+        uiMessage = ""
+        val intent = Intent(context, RecordingService::class.java).setAction(action)
+            .putExtra("mode", mode).putExtra("monitor", monitor)
+        runCatching {
+            if (action == RecordingService.STOP) context.startService(intent)
+            else ContextCompat.startForegroundService(context, intent)
+        }.onFailure { uiMessage = it.message ?: "Audio service could not start" }
+    }
+    fun requestLooper(slot: Int) {
+        if (recording || monitorOnly || busy || loopBusy) { uiMessage = "Stop the recorder or USB monitor before starting a loop."; return }
+        if (!hasMic()) return
+        loopBusy = true; uiMessage = ""
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val audio = context.getSystemService(AudioManager::class.java)
+                    val input = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.isUsbAudio() }
+                    looper.tap(context, slot, input, input?.let { audio.usbOutputFor(it) })
                 }
-
-            }
-        ) { insets ->
-            Column(Modifier.padding(insets).verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("SCARLETT", color = MaterialTheme.colorScheme.onSurface, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
-                    TextButton(onClick = { themeMode = (themeMode + 1) % 3 }) { Text(if (themeMode == 1) "LIGHT" else if (themeMode == 2) "DARK" else "SYSTEM", fontSize = 10.sp) }
-                }
-                if (page == "Looper") { LooperPage(context, looper); return@Column }
-                if (page == "Mixer") { MixerPage(); return@Column }
-                if (page == "Effects") { EffectsPage(recorder); return@Column }
-                                if (page == "Recordings") { TextButton(onClick = { showRecordings = true }) { Text("Open recordings") }; return@Column }
-                val device by usbAudio.device.collectAsState()
-                Surface(color = if (device != null) Color(0xFF278839).copy(alpha = .18f) else MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp)) {
-                    TextButton(onClick = { usbAudio.refresh() }, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (device != null) "●  USB Audio Connected" else "○  Connect USB audio interface",
-                            color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                if (!monitoringActive || recording) Text(
-                    "%02d:%02d".format(seconds / 60, seconds % 60),
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                    fontSize = 60.sp, fontWeight = FontWeight.Bold)
-                ChannelMeter("INPUT 1", "Mono", levels.first)
-                ChannelMeter("INPUT 2", "Mono", levels.second)
-                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(if (monitoringActive && !recording) "Input routing" else "Recording format", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) { listOf("Stereo", "Mono 1", "Mono 2", "Getrennt").forEach { value -> FilterChip(modifier = Modifier.weight(1f), enabled = !recording, selected = mode == value, onClick = { if (monitoringActive) { mode = value; val restart = android.content.Intent(context, RecordingService::class.java).setAction("MONITOR").putExtra("mode", value); androidx.core.content.ContextCompat.startForegroundService(context, restart) } else mode = value }, label = { Text(if (value == "Getrennt") "Split" else value, fontSize = 10.sp, maxLines = 1) }) } }
-                        Text("48 kHz · 16 bit · WAV and MP3 export", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = if (recording) monitoring else monitoringActive, onCheckedChange = {
-                        monitoring = it
-                        recorder.monitorEnabled = it
-                        val intent = android.content.Intent(context, RecordingService::class.java)
-                        if (it && !recording) androidx.core.content.ContextCompat.startForegroundService(context, intent.setAction("MONITOR").putExtra("mode", mode))
-                        else if (!it && !recording) context.startService(intent.setAction("STOP"))
-                    })
-                    Text("USB monitoring")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = recorderMetronome, onCheckedChange = { recorderMetronome = it; recorder.metronomeEnabled = it; recorder.bpm = recorderBpm })
-                    Text("Metronome")
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedTextField(value = recorderBpm.toInt().toString(), onValueChange = { it.toFloatOrNull()?.let { value -> recorderBpm = value.coerceIn(40f, 240f); recorder.bpm = recorderBpm } }, label = { Text("BPM") }, singleLine = true, modifier = Modifier.width(100.dp))
-                }
-                Text(if (audioError.isNotEmpty()) audioError else if (recording) "Recording · ${seconds}s" else if (monitoringActive) "Monitoring active" else "Ready", color = if (recording || monitoringActive) Scarlett else Color.Gray)
-                if (!monitoringActive || recording) Button(onClick = {
-                    val intent = android.content.Intent(context, RecordingService::class.java)
-                    if (recording) context.startService(intent.setAction("STOP"))
-                    else runCatching {
-                        androidx.core.content.ContextCompat.startForegroundService(context, intent.putExtra("mode", mode))
-                    }.onFailure { recorder.error.value = it.message ?: "Start failed" }
-                }, modifier = Modifier.align(Alignment.CenterHorizontally).size(104.dp).semantics { contentDescription = if (recording) "Stop recording" else "Start recording" }, colors = ButtonDefaults.buttonColors(containerColor = Scarlett), shape = CircleShape) { Text(if (recording) "■" else "●", color = Color.White, fontSize = 42.sp) }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(enabled = !recording && !monitoringActive, onClick = { showRecordings = true }) { Text("Open recordings") }
-                    OutlinedButton(onClick = { context.startActivity(android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE)) }) { Text("Open folder") }
-                }
-            }
+            } catch (failure: Exception) { uiMessage = failure.message ?: "Loop could not start" }
+            finally { loopBusy = false }
         }
     }
-}
 
-@Composable private fun LooperPage(context: android.content.Context, looper: LooperEngine) {
-    val state by looper.state.collectAsState()
-    val length by looper.loopSeconds.collectAsState()
-    val progress by looper.loopProgress.collectAsState()
-    var bpm by remember { mutableStateOf(120f) }
-    var metronomeOn by remember { mutableStateOf(false) }
-    var selectedSlot by remember { mutableStateOf(0) }
-    val slotStates = remember { mutableStateListOf(*Array(4) { LooperState.IDLE }) }
-    val slotLengths = remember { mutableStateListOf(*Array(4) { 0f }) }
-
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("LIVE LOOPER", color = MaterialTheme.colorScheme.onSurface, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Text("Tap: record/stop · double-tap: overdub · hold: delete", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-            Text("BPM ${bpm.toInt()}", color = MaterialTheme.colorScheme.onSurface)
-            Slider(value = bpm, onValueChange = { bpm = it; looper.bpm = it }, valueRange = 40f..220f)
-
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                repeat(2) { row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                repeat(2) { column ->
-                    val slot = row * 2 + column
-                    val active = selectedSlot == slot
-                    Box(
-                        Modifier.weight(1f).aspectRatio(1f)
-                            .pointerInput(slot, length) {
-                                detectTapGestures(
-                                    onDoubleTap = {
-                                        selectedSlot = slot
-                                        if (slotStates[slot] == LooperState.PLAYING) {
-                                            looper.toggleOverdub(slot)
-                                            slotStates[slot] = LooperState.OVERDUBBING
-                                        }
-                                    },
-                                    onLongPress = {
-                                        if (selectedSlot == slot) looper.clear(slot)
-                                        slotStates[slot] = LooperState.IDLE
-                                        slotLengths[slot] = 0f
-                                    },
-                                    onTap = {
-                                        selectedSlot = slot
-                                        when (slotStates[slot]) {
-                                            LooperState.IDLE -> {
-                                                val audio = context.getSystemService(AudioManager::class.java)
-                                                val input = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
-                                                val output = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
-                                                if (input != null && output != null && looper.start(input, output, slot)) slotStates[slot] = LooperState.RECORDING
-                                            }
-                                            LooperState.RECORDING -> {
-                                                looper.finishLoop(slot)
-                                                slotStates[slot] = LooperState.PLAYING
-                                                slotLengths[slot] = length
-                                            }
-                                            LooperState.PLAYING, LooperState.OVERDUBBING -> {
-                                                looper.toggleOverdub(slot)
-                                                slotStates[slot] = if (slotStates[slot] == LooperState.OVERDUBBING) LooperState.PLAYING else LooperState.OVERDUBBING
-                                            }
-                                        }
-                                    }
-                                )
+    MaterialTheme(colorScheme = darkColorScheme(primary = Ice, secondary = Mint, error = Ruby, background = DarkCanvas,
+        surface = Panel, surfaceVariant = Color(0xFF202C43), onSurface = Bright, onSurfaceVariant = Quiet)) {
+        GlassBackground {
+            Scaffold(containerColor = Color.Transparent, bottomBar = {
+                StudioNav(page) { page = it; uiMessage = "" }
+            }) { padding ->
+                key(page) {
+                    Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Spacer(Modifier.height(2.dp))
+                        StudioTop(device, onRefresh = { usb.refresh() })
+                        if (uiMessage.isNotEmpty()) MessagePanel(uiMessage)
+                        when (page) {
+                            "Record" -> RecorderPage(
+                                device, recording, monitorOnly, monitorOn, busy || loopBusy, loopActive, levels, seconds, mode,
+                                statusMessage = error.ifBlank { notice }, recorder = recorder,
+                                onMode = { mode = it; if (monitorOnly) recorder.monitorMode.value = it },
+                                onRecord = {
+                                    if (recording) command(RecordingService.STOP)
+                                    else command(RecordingService.RECORD, monitorOnly && monitorOn)
+                                },
+                                onMonitor = { enabled ->
+                                    if (recording) recorder.monitorEnabled.value = enabled
+                                    else command(if (enabled) RecordingService.MONITOR else RecordingService.STOP)
+                                }
+                            )
+                            "Loops" -> LoopsPage(looper, busy || loopBusy, ::requestLooper)
+                            "Mixer" -> MixerPage(looper)
+                            "Effects" -> EffectsPage(recorder) {
+                                if (android.os.Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
-                            .background(
-                                when (slotStates[slot]) {
-                                    LooperState.RECORDING -> Scarlett.copy(alpha = .18f)
-                                    LooperState.PLAYING -> Color(0xFF36B637).copy(alpha = .18f)
-                                    LooperState.OVERDUBBING -> Color(0xFFFFB020).copy(alpha = .18f)
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
-                                }, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Canvas(Modifier.fillMaxSize().padding(6.dp)) {
-                            drawArc(Color(0xFF3A3D44), -90f, 360f, false, style = Stroke(10f, cap = StrokeCap.Round))
-                            val sweep = if (active) progress * 360f else if (slotLengths[slot] > 0f) 360f else 0f
-                            drawArc(when (slotStates[slot]) { LooperState.RECORDING -> Scarlett; LooperState.OVERDUBBING -> Color(0xFFFFB020); else -> Color(0xFF62C978) }, -90f, sweep, false, style = Stroke(10f, cap = StrokeCap.Round))
+                            "Library" -> RecordingsPage(recording || busy)
                         }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("${slot + 1}", color = MaterialTheme.colorScheme.onSurface, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                            Text(when (slotStates[slot]) { LooperState.IDLE -> "Empty"; LooperState.RECORDING -> "Recording"; LooperState.PLAYING -> "Playing"; LooperState.OVERDUBBING -> "Overdub" }, color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            if (slotLengths[slot] > 0f) Text("%.2f s".format(slotLengths[slot]), fontSize = 14.sp)
-                        }
+                        Spacer(Modifier.height(8.dp))
                     }
                 }
             }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Selected loop: ${selectedSlot + 1}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("${"%.2f".format(length)} s", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { metronomeOn = !metronomeOn; looper.metronomeEnabled = metronomeOn; looper.bpm = bpm }) {
-                    Text(if (metronomeOn) "STOP METRONOME" else "METRONOME")
-                }
-                OutlinedButton(onClick = {
-                    looper.clear(selectedSlot)
-                    slotStates[selectedSlot] = LooperState.IDLE
-                    slotLengths[selectedSlot] = 0f
-                }) { Text("CLEAR") }
-            }
-            OutlinedButton(onClick = {
-                looper.stop()
-                repeat(4) { slot -> looper.clear(slot); slotStates[slot] = LooperState.IDLE; slotLengths[slot] = 0f }
-            }, modifier = Modifier.fillMaxWidth()) { Text("■  Stop all & clear") }
-            Text("State: ${state.name} · Loop length: ${"%.2f".format(length)} s", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
-@Composable private fun MixerPage() {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("LOOP MIXER", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Text("Mixer controls are not connected yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            repeat(4) { index ->
-                Text("Loop ${index + 1}")
-                Slider(value = .8f, onValueChange = {}, enabled = false)
+@Composable private fun StudioTop(device: UsbAudioDevice?, onRefresh: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(42.dp).background(Brush.linearGradient(listOf(Color(0xFF755E9A), Color(0xFF323E68))), RoundedCornerShape(14.dp))
+            .border(1.dp, GlassLine, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
+            Glyph("Record", Bright, Modifier.size(23.dp))
+        }
+        Column(Modifier.weight(1f).padding(start = 11.dp)) {
+            Text("Scarlett", color = Bright, fontSize = 23.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.65).sp)
+            Eyebrow("PORTABLE STUDIO")
+        }
+        Surface(onClick = onRefresh, color = Color.Transparent, shape = CircleShape) {
+            StatusPill(if (device != null) "USB online" else "USB offline", if (device != null) Mint else Ice)
+        }
+    }
+}
+
+@Composable private fun StudioNav(selected: String, onSelect: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 9.dp)
+        .background(Color(0xF0172136), RoundedCornerShape(25.dp)).border(1.dp, GlassLine, RoundedCornerShape(25.dp)).padding(5.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly) {
+        for (page in listOf("Record", "Loops", "Mixer", "Effects", "Library")) {
+            val chosen = selected == page
+            val color = if (chosen) Ice else Quiet
+            val pill = RoundedCornerShape(18.dp)
+            Column(Modifier.weight(1f).clip(pill).background(if (chosen) Ice.copy(alpha = .17f) else Color.Transparent)
+                .selectable(selected = chosen, onClick = { onSelect(page) }, role = Role.Tab).padding(vertical = 7.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Glyph(page, color)
+                Text(page, color = color, fontSize = 10.sp, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
             }
         }
     }
 }
 
-@Composable private fun EffectsPage(recorder: AudioRecorder) { Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { Text("EFFECTS", color = MaterialTheme.colorScheme.onSurface, fontSize = 22.sp, fontWeight = FontWeight.Bold); Text("Loop effects are not connected yet.", color = MaterialTheme.colorScheme.onSurfaceVariant); Text("USB monitoring is unprocessed. No gate, EQ or compressor is applied.", color = MaterialTheme.colorScheme.onSurfaceVariant) } } }
+@Composable private fun MessagePanel(text: String) {
+    GlassPanel(Modifier.fillMaxWidth(), padding = 12) { Text(text, color = Amber, fontSize = 13.sp) }
+}
 
-@Composable private fun ChannelMeter(name: String, type: String, level: Float) {
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(name, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold); Text(if (level > 0f) "%.1f dBFS".format(20 * kotlin.math.log10(level)) else "−∞ dBFS", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(12.dp), color = if (level > .85f) Color.Red else Color(0xFF62C978), trackColor = Color(0xFF303238))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(type, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp); Text("Monitoring", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) }
+@Composable private fun RecorderPage(
+    device: UsbAudioDevice?, recording: Boolean, monitorOnly: Boolean, monitorOn: Boolean, busy: Boolean, loopActive: Boolean,
+    levels: Pair<Float, Float>, seconds: Long, mode: String, statusMessage: String, recorder: AudioRecorder,
+    onMode: (String) -> Unit, onRecord: () -> Unit, onMonitor: (Boolean) -> Unit
+) {
+    var metro by remember { mutableStateOf(recorder.metronomeEnabled) }
+    var bpm by remember { mutableFloatStateOf(recorder.bpm) }
+    val canRecord = !busy && (recording || (device != null && !loopActive))
+    GlassPanel(Modifier.fillMaxWidth(), highlight = true, padding = 16) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Eyebrow("01  /  RECORDER", Ice)
+            StatusPill(if (busy) "Saving / starting" else if (recording) "Recording" else if (monitorOnly) "Monitoring" else "Standby",
+                if (recording) Ruby else if (monitorOnly) Mint else Ice)
+        }
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60), fontSize = 65.sp,
+                lineHeight = 69.sp, fontWeight = FontWeight.Light, letterSpacing = (-4).sp, fontFamily = FontFamily.Monospace, color = Bright)
+            Eyebrow("48 kHz   ·   PCM 16-BIT", Quiet)
+        }
+        Box(Modifier.fillMaxWidth().height(94.dp), contentAlignment = Alignment.Center) {
+            val red = if (canRecord) Ruby else Color(0xFFBA7185)
+            Canvas(Modifier.matchParentSize()) {
+                val center = Offset(size.width / 2, size.height / 2)
+                val radius = 46.dp.toPx()
+                drawCircle(Brush.radialGradient(listOf(red.copy(alpha = .27f), Color.Transparent), center, radius * 1.65f),
+                    radius * 1.65f, center)
+                drawCircle(red.copy(alpha = .4f), radius, center, style = Stroke(1.dp.toPx()))
+            }
+            Surface(onClick = onRecord, enabled = canRecord, color = red.copy(alpha = .18f),
+                shape = CircleShape, modifier = Modifier.size(76.dp).border(1.dp, red.copy(alpha = .55f), CircleShape)
+                    .semantics { contentDescription = if (recording) "Stop recording" else "Start recording" }) {
+                Box(contentAlignment = Alignment.Center) {
+                    val size = if (recording) 26.dp else 30.dp
+                    Box(Modifier.size(size).background(red, if (recording) RoundedCornerShape(6.dp) else CircleShape))
+                }
+            }
+        }
+        Text(when {
+            recording -> "Tap to finalize WAV"
+            loopActive -> "Stop the looper to start recording"
+            device == null -> "Connect a USB audio interface to record"
+            else -> "Tap to record"
+        }, color = Quiet, modifier = Modifier.align(Alignment.CenterHorizontally), fontSize = 12.sp)
+    }
+    GlassPanel(Modifier.fillMaxWidth(), padding = 14) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Eyebrow("INPUT LEVELS", Ice)
+            Text(device?.label ?: "No input", modifier = Modifier.widthIn(max = 170.dp), color = Quiet, fontSize = 11.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(15.dp)) {
+            ChannelMeter("INPUT 1", levels.first, Modifier.weight(1f))
+            ChannelMeter("INPUT 2", levels.second, Modifier.weight(1f))
         }
     }
+    if (statusMessage.isNotEmpty()) MessagePanel(statusMessage)
+    GlassPanel(Modifier.fillMaxWidth(), padding = 14) {
+        Eyebrow("INPUT ROUTING", Ice)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for ((value, label) in listOf("Stereo" to "Stereo", "Mono 1" to "In 1", "Mono 2" to "In 2", "Getrennt" to "Split")) {
+                val chosen = value == mode
+                val shape = RoundedCornerShape(12.dp)
+                Box(Modifier.weight(1f).clip(shape).background(if (chosen) Ice.copy(alpha = .19f) else DarkCanvas.copy(alpha = .42f))
+                    .selectable(chosen, enabled = !busy && !recording, role = Role.RadioButton, onClick = { onMode(value) })
+                    .padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                    Text(label, color = if (chosen) Ice else Quiet, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+        HorizontalDivider(color = GlassLine)
+        StudioToggle("USB monitor", if (device?.hasOutput == true) "Listen through your interface" else "USB output required", monitorOn,
+            enabled = !busy && !loopActive && (device?.hasOutput == true || monitorOn), onToggle = onMonitor)
+    }
+    GlassPanel(Modifier.fillMaxWidth(), padding = 14) {
+        StudioToggle("Metronome", "Monitor only · ${bpm.toInt()} BPM", metro, enabled = true) {
+            metro = it; recorder.metronomeEnabled = it
+        }
+        if (metro) Slider(value = bpm, onValueChange = { bpm = it; recorder.bpm = it }, valueRange = 40f..240f)
+    }
+}
+
+@Composable private fun StudioToggle(title: String, caption: String, checked: Boolean, enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Bright, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(caption, color = Quiet, fontSize = 11.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = title })
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable private fun LoopsPage(looper: LooperEngine, blocked: Boolean, tap: (Int) -> Unit) {
+    val slots by looper.slots.collectAsState()
+    val running by looper.active.collectAsState()
+    val progress by looper.progress.collectAsState()
+    val error by looper.error.collectAsState()
+    var bpm by remember { mutableFloatStateOf(looper.bpm) }
+    var click by remember { mutableStateOf(looper.metronomeEnabled) }
+    var confirm by remember { mutableStateOf(false) }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Clear all loops?") },
+        text = { Text("The four loop slots will be emptied.") },
+        confirmButton = { TextButton(onClick = { looper.stop(); looper.clearAll(); confirm = false }) { Text("Clear all") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
+    GlassPanel(Modifier.fillMaxWidth(), highlight = true) {
+        Eyebrow("02  /  LOOP LAB", Ice)
+        Text("Live loops", color = Bright, fontSize = 31.sp, fontWeight = FontWeight.SemiBold)
+        Text("Tap to record or finish · double-tap to overdub · hold to clear", color = Quiet, fontSize = 12.sp)
+        for (row in 0..1) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            for (col in 0..1) {
+                val i = row * 2 + col
+                val slot = slots[i]
+                val color = when (slot.state) {
+                    LoopTrackState.RECORDING -> Ruby
+                    LoopTrackState.PLAYING -> Mint
+                    LoopTrackState.OVERDUBBING -> Amber
+                    else -> Ice
+                }
+                val status = when (slot.state) {
+                    LoopTrackState.EMPTY -> "Empty"
+                    LoopTrackState.RECORDING -> "Recording"
+                    LoopTrackState.PLAYING -> if (running) "Playing" else "Ready"
+                    LoopTrackState.OVERDUBBING -> "Overdub"
+                }
+                Box(Modifier.weight(1f).aspectRatio(1f).clip(CircleShape)
+                    .background(color.copy(alpha = .11f)).border(1.dp, color.copy(alpha = .27f), CircleShape)
+                    .combinedClickable(enabled = !blocked, onClick = { tap(i) }, onDoubleClick = { looper.overdub(i) },
+                        onLongClick = { looper.clear(i) }),
+                    contentAlignment = Alignment.Center) {
+                    if (running && slot.state == LoopTrackState.PLAYING) Canvas(Modifier.fillMaxSize().padding(4.dp)) {
+                        drawArc(color, -90f, progress * 360f, false,
+                            style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round))
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("%02d".format(i + 1), color = color, fontSize = 30.sp, fontWeight = FontWeight.Light)
+                        Eyebrow(status.uppercase(), color)
+                        if (slot.seconds > 0f) Text("%.1f s".format(slot.seconds), color = Quiet, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FilledTonalButton(onClick = { looper.stop() }, enabled = running) { Text("Stop transport") }
+            TextButton(onClick = { confirm = true }) { Text("Clear all") }
+        }
+    }
+    if (error.isNotEmpty()) MessagePanel(error)
+    GlassPanel(Modifier.fillMaxWidth()) {
+        StudioToggle("Click track", "${bpm.toInt()} BPM · 4/4", click, true) { click = it; looper.metronomeEnabled = it }
+        Slider(value = bpm, onValueChange = { bpm = it; looper.bpm = it }, valueRange = 40f..220f)
+    }
+}
+
+@Composable private fun MixerPage(looper: LooperEngine) {
+    val slots by looper.slots.collectAsState()
+    var master by remember { mutableFloatStateOf(looper.mixer.masterVolume) }
+    GlassPanel(Modifier.fillMaxWidth(), highlight = true) {
+        Eyebrow("03  /  OUTPUT DESK", Ice)
+        Text("Loop mixer", color = Bright, fontSize = 31.sp, fontWeight = FontWeight.SemiBold)
+        Text("Master · ${(master * 100).toInt()}%", color = Quiet, fontSize = 13.sp)
+        Slider(value = master, onValueChange = { master = it; looper.mixer.masterVolume = it })
+    }
+    looper.mixer.tracks.forEachIndexed { i, track ->
+        var gain by remember { mutableFloatStateOf(track.volume) }
+        var muted by remember { mutableStateOf(track.muted) }
+        var solo by remember { mutableStateOf(track.solo) }
+        GlassPanel(Modifier.fillMaxWidth(), padding = 14) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Eyebrow("LOOP 0${i + 1}", Ice)
+                    Text(if (slots[i].seconds > 0f) "%.1f s".format(slots[i].seconds) else "Empty", color = Quiet, fontSize = 12.sp)
+                }
+                FilterChip(selected = muted, onClick = { muted = !muted; track.muted = muted }, label = { Text("Mute") })
+                Spacer(Modifier.width(6.dp))
+                FilterChip(selected = solo, onClick = { solo = !solo; track.solo = solo }, label = { Text("Solo") })
+            }
+            Slider(value = gain, onValueChange = { gain = it; track.volume = it }, modifier = Modifier.semantics { contentDescription = "Loop ${i+1} volume" })
+        }
+    }
+}
+
+@Composable private fun EffectsPage(recorder: AudioRecorder, notifications: () -> Unit) {
+    val fx by recorder.fx.collectAsState()
+    GlassPanel(Modifier.fillMaxWidth(), highlight = true) {
+        Eyebrow("04  /  MONITOR CHAIN", Ice)
+        Text("Effects", color = Bright, fontSize = 31.sp, fontWeight = FontWeight.SemiBold)
+        Text("Only the USB monitor signal is processed. Your WAV stays clean.", color = Quiet, fontSize = 13.sp)
+    }
+    GlassPanel(Modifier.fillMaxWidth()) {
+        Eyebrow("TONE", Ice)
+        Text("${fx.tone.toInt()} dB · Tilt EQ", color = Bright, fontSize = 15.sp)
+        Slider(value = fx.tone, onValueChange = { recorder.fx.value = fx.copy(tone = it) }, valueRange = -9f..9f, steps = 17)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Warm", fontSize = 12.sp, color = Quiet); Text("Bright", fontSize = 12.sp, color = Quiet)
+        }
+        StudioToggle("Compressor", "Gentle 3:1 control", fx.compressor, true) { recorder.fx.value = fx.copy(compressor = it) }
+        TextButton(onClick = { recorder.fx.value = FxSettings() }) { Text("Reset effects") }
+    }
+    if (android.os.Build.VERSION.SDK_INT >= 33) TextButton(onClick = notifications) { Text("Enable recording notifications") }
+}
+
+private data class LibraryState(val files: List<File> = emptyList(), val loaded: Boolean = false)
+
+@Composable private fun RecordingsPage(captureBusy: Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var message by remember { mutableStateOf("") }
+    var revision by remember { mutableIntStateOf(0) }
+    var library by remember { mutableStateOf(LibraryState()) }
+    var exporting by remember { mutableStateOf(false) }
+    var player by remember { mutableStateOf<MediaPlayer?>(null) }
+    var playback by remember { mutableStateOf<String?>(null) }
+    var pendingPath by rememberSaveable { mutableStateOf<String?>(null) }
+    fun stopPlayer() {
+        val current = player
+        player = null; playback = null
+        runCatching { current?.release() }
+    }
+    DisposableEffect(Unit) { onDispose { runCatching { player?.release() } } }
+    LaunchedEffect(revision, captureBusy) {
+        val list = withContext(Dispatchers.IO) {
+            val locations = listOfNotNull(context.getExternalFilesDir("recordings"), File(context.filesDir, "recordings"), context.filesDir)
+            locations.flatMap { it.listFiles()?.toList().orEmpty() }
+                .filter { it.isFile && it.extension in listOf("wav", "mp3") }.distinctBy { it.absolutePath }
+                .sortedByDescending { it.lastModified() }
+        }
+        library = LibraryState(list, true)
+    }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val file = pendingPath?.let(::File); pendingPath = null
+        if (uri != null && file != null) scope.launch {
+            message = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } ?: error("No destination") }
+                    .fold({ "Copy saved" }, { "Save failed: ${it.message}" })
+            }
+        }
+    }
+    GlassPanel(Modifier.fillMaxWidth(), highlight = true) {
+        Eyebrow("05  /  TAKE LIBRARY", Ice)
+        Text("Recordings", color = Bright, fontSize = 31.sp, fontWeight = FontWeight.SemiBold)
+        Text(if (exporting) "Exporting MP3…" else "${library.files.size} saved takes · WAV / MP3", color = Quiet, fontSize = 13.sp)
+    }
+    if (message.isNotBlank()) MessagePanel(message)
+    if (library.loaded && library.files.isEmpty()) {
+        GlassPanel(Modifier.fillMaxWidth()) {
+            Text("No saved takes yet", color = Bright, fontWeight = FontWeight.SemiBold)
+            Text("Finished recordings will appear here.", color = Quiet, fontSize = 13.sp)
+        }
+    }
+    library.files.take(100).forEach { file -> key(file.absolutePath) {
+        GlassPanel(Modifier.fillMaxWidth(), padding = 12) {
+            Text(file.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Eyebrow("${file.extension.uppercase()}  ·  ${file.length() / 1024} KB")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(enabled = !captureBusy, onClick = {
+                    val wasPlaying = playback == file.absolutePath
+                    stopPlayer()
+                    if (!wasPlaying) runCatching {
+                        val fresh = MediaPlayer().also { player = it }
+                        playback = file.absolutePath
+                        fresh.setDataSource(file.absolutePath)
+                        fresh.setOnPreparedListener { if (player === it) it.start() }
+                        fresh.setOnCompletionListener { if (player === it) stopPlayer() }
+                        fresh.setOnErrorListener { failed, _, _ -> if (player === failed) { stopPlayer(); message = "Playback failed" }; true }
+                        fresh.prepareAsync()
+                    }.onFailure { stopPlayer(); message = "Playback failed" }
+                }) { Text(if (playback == file.absolutePath) "Stop" else "Play") }
+                TextButton(onClick = {
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
+                        val intent = Intent(Intent.ACTION_SEND).setType(if (file.extension == "mp3") "audio/mpeg" else "audio/wav")
+                            .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        context.startActivity(Intent.createChooser(intent, "Share recording"))
+                    }.onFailure { message = "Share failed. Use Save copy instead." }
+                }) { Text("Share") }
+                TextButton(onClick = { pendingPath = file.absolutePath; save.launch(file.name) }) { Text("Save copy") }
+            }
+            if (file.extension == "wav") TextButton(enabled = !exporting && !captureBusy, onClick = {
+                exporting = true
+                scope.launch {
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            Mp3Exporter.export(file, File(file.parentFile, file.nameWithoutExtension + "-${System.currentTimeMillis()}.mp3"))
+                        }
+                        message = result.fold({ "MP3 saved · 192 kbps" }, { "MP3 export failed: ${it.message}" })
+                        revision++
+                    } finally { exporting = false }
+                }
+            }) { Text("Export MP3") }
+        }
+    } }
 }

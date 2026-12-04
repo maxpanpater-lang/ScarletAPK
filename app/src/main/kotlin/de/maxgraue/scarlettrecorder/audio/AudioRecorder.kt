@@ -1,139 +1,168 @@
 package de.maxgraue.scarlettrecorder.audio
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.MediaRecorder
-import android.media.AudioDeviceInfo
 import android.media.AudioTrack
-import android.media.AudioAttributes
+import android.media.MediaRecorder
 import java.io.File
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.abs
 
-class AudioRecorder(private val sampleRate: Int = 48_000, private val channels: Int = 2) {
-    val levels = MutableStateFlow(Pair(0f, 0f))
+class AudioRecorder(private val sampleRate: Int = 48_000) {
+    val levels = MutableStateFlow(0f to 0f)
     val error = MutableStateFlow("")
+    val notice = MutableStateFlow("")
     val elapsedSeconds = MutableStateFlow(0L)
-    @Volatile var monitorEnabled = false
+    val monitorEnabled = MutableStateFlow(false)
+    val monitorMode = MutableStateFlow("Stereo")
+    val fx = MutableStateFlow(FxSettings())
     @Volatile var metronomeEnabled = false
     @Volatile var bpm = 120f
-    private var record: AudioRecord? = null
-    private var thread: Thread? = null
+    @Volatile private var record: AudioRecord? = null
+    @Volatile private var thread: Thread? = null
     private val running = AtomicBoolean(false)
-    fun start(file: File? = null, device: AudioDeviceInfo? = null, mode: String = "Stereo", output: AudioDeviceInfo? = null): Boolean {
-        if (running.get() || thread?.isAlive == true) return false
-        val mask = if (channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
-        val min = AudioRecord.getMinBufferSize(sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
-        if (min <= 0) return false
-        val r = AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT, min * 2)
-        if (r.state != AudioRecord.STATE_INITIALIZED) {
-            r.release()
-            return false
+
+    fun start(context: Context, file: File?, device: AudioDeviceInfo, mode: String, output: AudioDeviceInfo?, onEnded: () -> Unit) {
+        check(thread?.isAlive != true) { "Previous recording is still being saved" }
+        error.value = ""; notice.value = ""; elapsedSeconds.value = 0
+        val mask = AudioFormat.CHANNEL_IN_STEREO
+        val minBytes = AudioRecord.getMinBufferSize(sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        check(minBytes > 0) { "48 kHz stereo input is not supported" }
+        val count = (minBytes / 4).coerceIn(240, 2048) * 2
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Allow microphone access first")
         }
-        if (device == null || !r.setPreferredDevice(device)) {
-            r.release()
-            return false
-        }
-        val wav = file?.let { WavWriter(it, sampleRate, if (mode == "Stereo") 2 else 1) }
-        val second = if (file != null && mode == "Getrennt") WavWriter(File(file.parentFile, file.nameWithoutExtension + "-input2.wav"), sampleRate, 1) else null
-        error.value = ""
-        elapsedSeconds.value = 0
-        record = r; running.set(true); r.startRecording()
-        thread = Thread({
-            val buffer = ShortArray(min)
-            val left = ShortArray(min / 2)
-            val right = ShortArray(min / 2)
-            var frames = 0L
-            var monitor: AudioTrack? = null
-            var metronomeSample = 0L
-            val wavQueue = wav?.let { PcmWriteQueue(it) }
-            val secondQueue = second?.let { PcmWriteQueue(it) }
-            try {
-                if (output != null) {
-                    monitor = AudioTrack.Builder()
-                        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                        .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                        .setBufferSizeInBytes(maxOf(min * 2, AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)))
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                        .build()
-                    check(monitor.setPreferredDevice(output)) { "USB monitoring output unavailable" }
-                    monitor.play()
+        val r = AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT, minBytes * 2)
+        var first: PcmWriteQueue? = null
+        var second: PcmWriteQueue? = null
+        try {
+            check(r.state == AudioRecord.STATE_INITIALIZED && r.setPreferredDevice(device)) { "USB input unavailable" }
+            r.startRecording()
+            check(r.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Android did not start USB capture" }
+            first = file?.let { PcmWriteQueue(WavWriter(it, sampleRate, if (mode == "Stereo") 2 else 1)) }
+            second = if (file != null && mode == "Getrennt") PcmWriteQueue(WavWriter(File(file.parentFile, file.nameWithoutExtension + "-input2.wav"), sampleRate, 1)) else null
+            val leftQueue = first
+            val rightQueue = second
+            record = r
+            running.set(true)
+            thread = Thread({
+                val pcm = ShortArray(count)
+                val left = ShortArray(count / 2)
+                val right = ShortArray(count / 2)
+                val click = StereoClick(sampleRate)
+                val processor = MonitorFx(sampleRate)
+                var frames = 0L
+                var monitor: AudioTrack? = null
+                var unroutedSince = System.nanoTime()
+                fun closeMonitor() {
+                    val current = monitor
+                    monitor = null
+                    runCatching { current?.stop() }
+                    runCatching { current?.release() }
                 }
-                while (running.get()) {
-                    val n = r.read(buffer, 0, buffer.size)
-                    check(n > 0 && n % 2 == 0) { "Audio input interrupted ($n)" }
-                    // Android can briefly report null while USB routing is refreshed.
-                    // Only a confirmed different device is treated as disconnect.
-                    val routedInput = r.routedDevice
-                    if (routedInput != null && routedInput.id != device.id) {
-                        throw IllegalStateException("USB audio connection interrupted")
-                    }
-                    var peakLeft = 0
-                    var peakRight = 0
-                    for (i in 0 until n / 2) {
-                        left[i] = buffer[i * 2]
-                        right[i] = buffer[i * 2 + 1]
-                        peakLeft = maxOf(peakLeft, abs(left[i].toInt()))
-                        peakRight = maxOf(peakRight, abs(right[i].toInt()))
-                    }
-                    levels.value = Pair(peakLeft / 32768f, peakRight / 32768f)
-                    when (mode) {
-                        "Stereo" -> wavQueue?.offer(buffer, n)
-                        "Mono 2" -> wavQueue?.offer(right, n / 2)
-                        else -> wavQueue?.offer(left, n / 2)
-                    }
-                    secondQueue?.offer(right, n / 2)
-                    if (monitorEnabled && monitor != null) {
-                        check(monitor.routedDevice == null || monitor.routedDevice?.id == output?.id) { "Monitoring-Ausgang getrennt" }
-                        if (mode == "Mono 1" || mode == "Mono 2") {
-                            val mono = if (mode == "Mono 1") left else right
-                            for (i in 0 until n / 2) {
-                                buffer[i * 2] = mono[i]
-                                buffer[i * 2 + 1] = mono[i]
-                            }
+                fun monitorFailed(message: String) {
+                    notice.value = message
+                    monitorEnabled.value = false
+                    closeMonitor()
+                }
+                try {
+                    while (running.get()) {
+                        val n = r.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
+                        if (!running.get()) break
+                        leftQueue?.checkFailure(); rightQueue?.checkFailure()
+                        check(n > 0 && n % 2 == 0) { "USB capture interrupted (code $n)" }
+                        val routed = r.routedDevice
+                        if (routed == null) {
+                            check(System.nanoTime() - unroutedSince < 1_000_000_000L) { "USB input route lost" }
+                            continue
                         }
-                        if (metronomeEnabled) {
-                            val beatLength = (sampleRate * 60f / bpm.coerceIn(40f, 240f)).toLong().coerceAtLeast(1)
-                            for (i in 0 until n) {
-                                val beatPosition = metronomeSample % beatLength
-                                if (beatPosition < sampleRate / 180) {
-                                    val beat = (metronomeSample / beatLength) % 4
-                                    val envelope = 1f - beatPosition.toFloat() / (sampleRate / 180f)
-                                    val level = if (beat == 0L) 10500f else 6500f
-                                    val click = (envelope * level).toInt()
-                                    buffer[i] = (buffer[i].toInt() + click).coerceAtMost(32767).toShort()
+                        check(routed.id == device.id) { "USB input disconnected" }
+                        unroutedSince = System.nanoTime()
+                        var pl = 0; var pr = 0
+                        for (i in 0 until n / 2) {
+                            left[i] = pcm[2 * i]; right[i] = pcm[2 * i + 1]
+                            pl = maxOf(pl, abs(left[i].toInt())); pr = maxOf(pr, abs(right[i].toInt()))
+                        }
+                        levels.value = pl / 32768f to pr / 32768f
+                        when (mode) {
+                            "Stereo" -> leftQueue?.offer(pcm, n)
+                            "Mono 2" -> leftQueue?.offer(right, n / 2)
+                            else -> leftQueue?.offer(left, n / 2)
+                        }
+                        rightQueue?.offer(right, n / 2)
+                        if (!monitorEnabled.value) closeMonitor()
+                        else if (output == null) monitorFailed("No USB monitoring output")
+                        else try {
+                            if (monitor == null) {
+                                monitor = AudioTrack.Builder()
+                                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                                    .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                                    .setBufferSizeInBytes(maxOf(count * 4, AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)))
+                                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                                    .build()
+                                check(monitor!!.setPreferredDevice(output)) { "USB monitor unavailable" }
+                                monitor!!.play()
+                            }
+                            val track = monitor!!
+                            val route = track.routedDevice
+                            check(route == null || route.id == output.id) { "USB monitoring output disconnected" }
+                            if (route != null) {
+                                val monitorRoute = monitorMode.value
+                                if (monitorRoute == "Mono 1" || monitorRoute == "Mono 2") {
+                                    val mono = if (monitorRoute == "Mono 1") left else right
+                                    for (i in 0 until n / 2) { pcm[2 * i] = mono[i]; pcm[2 * i + 1] = mono[i] }
                                 }
-                                metronomeSample++
+                                processor.process(pcm, n, fx.value)
+                                if (metronomeEnabled) click.mix(pcm, n, bpm)
+                                // Monitor buffer pressure must never delay writing the recording.
+                                check(track.write(pcm, 0, n, AudioTrack.WRITE_NON_BLOCKING) >= 0) { "USB monitor write failed" }
+                            } else {
+                                java.util.Arrays.fill(pcm, 0, n, 0.toShort())
+                                check(track.write(pcm, 0, n, AudioTrack.WRITE_NON_BLOCKING) >= 0) { "USB monitor write failed" }
                             }
-                        }
-                        monitor.write(buffer, 0, n, AudioTrack.WRITE_BLOCKING)
+                        } catch (failure: Exception) { monitorFailed(failure.message ?: "USB monitor stopped") }
+                        frames += n / 2
+                        elapsedSeconds.value = frames / sampleRate
                     }
-                    frames += n / 2
-                    elapsedSeconds.value = frames / sampleRate
+                } catch (failure: Exception) {
+                    error.value = failure.message ?: "Recording stopped unexpectedly"
+                } finally {
+                    val unexpected = running.getAndSet(false)
+                    runCatching { r.stop() }; runCatching { r.release() }
+                    closeMonitor()
+                    listOfNotNull(leftQueue, rightQueue).forEach {
+                        runCatching { it.close() }.onFailure { failure ->
+                            error.value = "WAV not saved completely: ${failure.message ?: "storage error"}"
+                        }
+                    }
+                    levels.value = 0f to 0f
+                    if (unexpected) onEnded()
                 }
-            } catch (failure: Exception) {
-                error.value = failure.message ?: "Recording error"
-            } finally {
-                running.set(false)
-                runCatching { r.stop() }
-                r.release()
-                runCatching { monitor?.stop() }
-                monitor?.release()
-                runCatching { wavQueue?.close() }.onFailure { error.value = "WAV could not be finalized" }
-                runCatching { secondQueue?.close() }
-                levels.value = Pair(0f, 0f)
-            }
-        }, "scarlett-recorder")
-        thread!!.start(); return true
+            }, "scarlett-recorder").also { it.start() }
+        } catch (failure: Exception) {
+            running.set(false)
+            runCatching { r.stop() }; runCatching { r.release() }
+            runCatching { first?.close() }; runCatching { second?.close() }
+            record = null
+            throw failure
+        }
     }
+
+    /** Caller runs this off Android's UI thread. */
     fun stop() {
         running.set(false)
         runCatching { record?.stop() }
-        thread?.join(3000)
-        if (thread?.isAlive != true) {
-            thread = null
-            record = null
-        }
+        val current = thread ?: return
+        current.join(17000)
+        if (current.isAlive) throw TimeoutException("Recording is still being saved")
+        thread = null
+        record = null
     }
 }

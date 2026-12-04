@@ -1,32 +1,53 @@
 package de.maxgraue.scarlettrecorder.audio
 
+import java.io.IOException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
-/** Bounded producer/consumer queue so storage I/O never blocks the audio reader. */
-class PcmWriteQueue(private val writer: WavWriter, capacity: Int = 8) : AutoCloseable {
-    private val queue = LinkedBlockingQueue<ShortArray>()
+/** Bounded queue. Fail visibly rather than grow without limit or silently drop audio. */
+class PcmWriteQueue(
+    private val write: (ShortArray) -> Unit,
+    private val finish: () -> Unit,
+    capacity: Int = 32
+) : AutoCloseable {
+    constructor(writer: WavWriter) : this({ writer.writePcm16(it) }, { writer.close() })
+
+    private val queue = LinkedBlockingQueue<ShortArray>(capacity)
+    private val failure = AtomicReference<Throwable?>()
     @Volatile private var closed = false
     private val worker = Thread({
-        while (!closed || queue.isNotEmpty()) {
-            val chunk = queue.poll(50, TimeUnit.MILLISECONDS) ?: continue
-            writer.writePcm16(chunk)
+        try {
+            while (!closed || queue.isNotEmpty()) {
+                val chunk = queue.poll(40, TimeUnit.MILLISECONDS) ?: continue
+                write(chunk)
+            }
+        } catch (error: Exception) {
+            failure.compareAndSet(null, error)
+            queue.clear()
+        } finally {
+            try { finish() } catch (error: Exception) { failure.compareAndSet(null, error) }
         }
-        writer.close()
     }, "scarlett-wav-writer")
 
     init { worker.start() }
 
+    fun checkFailure() {
+        failure.get()?.let { throw IOException(it.message ?: "WAV write failed", it) }
+    }
+
     fun offer(samples: ShortArray, count: Int) {
-        if (closed || count <= 0) return
-        val copy = samples.copyOf(count)
-        // Never drop or block the audio reader. The writer drains this queue independently.
-        queue.add(copy)
+        checkFailure()
+        check(!closed)
+        if (count > 0 && !queue.offer(samples.copyOf(count))) {
+            throw IOException("Storage too slow; recording stopped to avoid missing audio")
+        }
     }
 
     override fun close() {
         closed = true
-        worker.join(3000)
-        if (worker.isAlive) writer.close()
+        worker.join(8000)
+        if (worker.isAlive) throw IOException("Storage did not finish in time; check recordings later")
+        checkFailure()
     }
 }

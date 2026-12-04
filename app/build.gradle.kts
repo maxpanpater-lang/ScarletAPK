@@ -4,14 +4,23 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-android { namespace = "de.maxgraue.scarlettrecorder"; compileSdk = 35
+android { defaultConfig.manifestPlaceholders["appLabel"] = "Scarlett Studio"; namespace = "de.maxgraue.scarlettrecorder"; compileSdk = 35
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    defaultConfig { applicationId = "de.maxgraue.scarlettrecorder"; minSdk = 29; targetSdk = 35; versionCode = 1; versionName = "0.1.0" }
+    defaultConfig { applicationId = "de.maxgraue.scarlettrecorder"; minSdk = 29; targetSdk = 35; versionCode = 2; versionName = "0.2.0" }
+    buildTypes {
+        getByName("debug") {
+            if (providers.gradleProperty("scarlettParallelPreview").orNull == "true") {
+                applicationIdSuffix = ".preview"
+                versionNameSuffix = "-preview"
+                manifestPlaceholders["appLabel"] = "Scarlett Studio Preview"
+            }
+        }
+    }
 }
 
 dependencies {
