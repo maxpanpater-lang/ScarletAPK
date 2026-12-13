@@ -103,11 +103,14 @@ class LooperEngine(private val rate: Int = 48_000) {
     }
 
     fun stop() {
-        running.set(false)
+        val (oldInput, oldOutput) = synchronized(controls) {
+            running.set(false)
+            input to output
+        }
         // Unblock a pending read/write without joining on the UI thread.
         Thread({
-            runCatching { input?.stop() }
-            runCatching { output?.pause() }
+            runCatching { oldInput?.stop() }
+            runCatching { oldOutput?.pause() }
         }, "scarlett-looper-stop").start()
     }
 
@@ -164,8 +167,13 @@ class LooperEngine(private val rate: Int = 48_000) {
                             }
                         }
                         if (metronomeEnabled) click.mix(out, n, bpm)
-                        val result = track.write(out, 0, n, AudioTrack.WRITE_NON_BLOCKING)
-                        if (running.get()) check(result >= 0) { "USB output interrupted" }
+                        var written = 0
+                        while (written < n && running.get()) {
+                            val result = track.write(out, written, n - written, AudioTrack.WRITE_BLOCKING)
+                            if (!running.get()) break
+                            check(result > 0) { "USB output interrupted" }
+                            written += result
+                        }
                     }
                 } catch (failure: Exception) {
                     if (running.get()) error.value = failure.message ?: "Looper stopped unexpectedly"
