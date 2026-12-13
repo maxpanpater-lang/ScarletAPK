@@ -60,6 +60,7 @@ class AudioRecorder(private val sampleRate: Int = 48_000) {
                 val processor = MonitorFx(sampleRate)
                 var frames = 0L
                 var monitor: AudioTrack? = null
+                var monitorRouteSince = 0L
                 var unroutedSince = System.nanoTime()
                 fun closeMonitor() {
                     val current = monitor
@@ -68,6 +69,7 @@ class AudioRecorder(private val sampleRate: Int = 48_000) {
                     runCatching { current?.release() }
                 }
                 fun monitorFailed(message: String) {
+                    if (file == null) kotlin.error(message)
                     notice.value = message
                     monitorEnabled.value = false
                     closeMonitor()
@@ -109,11 +111,14 @@ class AudioRecorder(private val sampleRate: Int = 48_000) {
                                     .build()
                                 check(monitor!!.setPreferredDevice(output)) { "USB monitor unavailable" }
                                 monitor!!.play()
+                                monitorRouteSince = System.nanoTime()
+                                notice.value = ""
                             }
                             val track = monitor!!
                             val route = track.routedDevice
                             check(route == null || route.id == output.id) { "USB monitoring output disconnected" }
                             if (route != null) {
+                                monitorRouteSince = System.nanoTime()
                                 val monitorRoute = monitorMode.value
                                 if (monitorRoute == "Mono 1" || monitorRoute == "Mono 2") {
                                     val mono = if (monitorRoute == "Mono 1") left else right
@@ -124,12 +129,15 @@ class AudioRecorder(private val sampleRate: Int = 48_000) {
                                 // Monitor buffer pressure must never delay writing the recording.
                                 check(track.write(pcm, 0, n, AudioTrack.WRITE_NON_BLOCKING) >= 0) { "USB monitor write failed" }
                             } else {
+                                check(System.nanoTime() - monitorRouteSince < 1_000_000_000L) { "USB monitor route lost" }
                                 java.util.Arrays.fill(pcm, 0, n, 0.toShort())
                                 check(track.write(pcm, 0, n, AudioTrack.WRITE_NON_BLOCKING) >= 0) { "USB monitor write failed" }
                             }
                         } catch (failure: Exception) { monitorFailed(failure.message ?: "USB monitor stopped") }
-                        frames += n / 2
-                        elapsedSeconds.value = frames / sampleRate
+                        if (file != null) {
+                            frames += n / 2
+                            elapsedSeconds.value = frames / sampleRate
+                        }
                     }
                 } catch (failure: Exception) {
                     error.value = failure.message ?: "Recording stopped unexpectedly"
