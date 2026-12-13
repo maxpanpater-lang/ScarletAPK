@@ -211,39 +211,47 @@ class MainActivity : ComponentActivity() {
     val canRecord = !busy && (recording || (device != null && !loopActive))
     GlassPanel(Modifier.fillMaxWidth(), highlight = true, padding = 16) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Eyebrow("01  /  RECORDER", Ice)
+            Eyebrow(if (monitorOnly && !recording) "01  /  MONITOR" else "01  /  RECORDER", Ice)
             StatusPill(if (busy) "Saving / starting" else if (recording) "Recording" else if (monitorOnly) "Monitoring" else "Standby",
                 if (recording) Ruby else if (monitorOnly) Mint else Ice)
         }
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60), fontSize = 65.sp,
-                lineHeight = 69.sp, fontWeight = FontWeight.Light, letterSpacing = (-4).sp, fontFamily = FontFamily.Monospace, color = Bright)
-            Eyebrow("48 kHz   ·   PCM 16-BIT", Quiet)
-        }
-        Box(Modifier.fillMaxWidth().height(94.dp), contentAlignment = Alignment.Center) {
-            val red = if (canRecord) Ruby else Color(0xFFBA7185)
-            Canvas(Modifier.matchParentSize()) {
-                val center = Offset(size.width / 2, size.height / 2)
-                val radius = 46.dp.toPx()
-                drawCircle(Brush.radialGradient(listOf(red.copy(alpha = .27f), Color.Transparent), center, radius * 1.65f),
-                    radius * 1.65f, center)
-                drawCircle(red.copy(alpha = .4f), radius, center, style = Stroke(1.dp.toPx()))
+        var showTransport by remember(monitorOnly) { mutableStateOf(false) }
+        if (monitorOnly && !recording) {
+            TextButton(onClick = { showTransport = !showTransport }, enabled = !busy) {
+                Text(if (showTransport) "Hide recorder" else "Show recorder")
             }
-            Surface(onClick = onRecord, enabled = canRecord, color = red.copy(alpha = .18f),
-                shape = CircleShape, modifier = Modifier.size(76.dp).border(1.dp, red.copy(alpha = .55f), CircleShape)
-                    .semantics { contentDescription = if (recording) "Stop recording" else "Start recording" }) {
-                Box(contentAlignment = Alignment.Center) {
-                    val size = if (recording) 26.dp else 30.dp
-                    Box(Modifier.size(size).background(red, if (recording) RoundedCornerShape(6.dp) else CircleShape))
+        }
+        if (!monitorOnly || recording || showTransport) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(String.format(Locale.ROOT, "%02d:%02d", if (recording) seconds / 60 else 0L, if (recording) seconds % 60 else 0L), fontSize = 65.sp,
+                    lineHeight = 69.sp, fontWeight = FontWeight.Light, letterSpacing = (-4).sp, fontFamily = FontFamily.Monospace, color = Bright)
+                Eyebrow("48 kHz   ·   PCM 16-BIT", Quiet)
+            }
+            Box(Modifier.fillMaxWidth().height(94.dp), contentAlignment = Alignment.Center) {
+                val red = if (canRecord) Ruby else Color(0xFFBA7185)
+                Canvas(Modifier.matchParentSize()) {
+                    val center = Offset(size.width / 2, size.height / 2)
+                    val radius = 46.dp.toPx()
+                    drawCircle(Brush.radialGradient(listOf(red.copy(alpha = .27f), Color.Transparent), center, radius * 1.65f),
+                        radius * 1.65f, center)
+                    drawCircle(red.copy(alpha = .4f), radius, center, style = Stroke(1.dp.toPx()))
+                }
+                Surface(onClick = onRecord, enabled = canRecord, color = red.copy(alpha = .18f),
+                    shape = CircleShape, modifier = Modifier.size(76.dp).border(1.dp, red.copy(alpha = .55f), CircleShape)
+                        .semantics { contentDescription = if (recording) "Stop recording" else "Start recording" }) {
+                    Box(contentAlignment = Alignment.Center) {
+                        val size = if (recording) 26.dp else 30.dp
+                        Box(Modifier.size(size).background(red, if (recording) RoundedCornerShape(6.dp) else CircleShape))
+                    }
                 }
             }
+            Text(when {
+                recording -> "Tap to finalize WAV"
+                loopActive -> "Stop the looper to start recording"
+                device == null -> "Connect a USB audio interface to record"
+                else -> "Tap to record"
+            }, color = Quiet, modifier = Modifier.align(Alignment.CenterHorizontally), fontSize = 12.sp)
         }
-        Text(when {
-            recording -> "Tap to finalize WAV"
-            loopActive -> "Stop the looper to start recording"
-            device == null -> "Connect a USB audio interface to record"
-            else -> "Tap to record"
-        }, color = Quiet, modifier = Modifier.align(Alignment.CenterHorizontally), fontSize = 12.sp)
     }
     GlassPanel(Modifier.fillMaxWidth(), padding = 14) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -451,7 +459,8 @@ private data class LibraryState(val files: List<File> = emptyList(), val loaded:
             Text("Finished recordings will appear here.", color = Quiet, fontSize = 13.sp)
         }
     }
-    library.files.take(100).forEach { file -> key(file.absolutePath) {
+    var visibleCount by rememberSaveable { mutableIntStateOf(50) }
+    library.files.take(visibleCount).forEach { file -> key(file.absolutePath) {
         GlassPanel(Modifier.fillMaxWidth(), padding = 12) {
             Text(file.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Eyebrow("${file.extension.uppercase()}  ·  ${file.length() / 1024} KB")
@@ -493,4 +502,7 @@ private data class LibraryState(val files: List<File> = emptyList(), val loaded:
             }) { Text("Export MP3") }
         }
     } }
+    if (library.files.size > visibleCount) {
+        TextButton(onClick = { visibleCount += 50 }) { Text("Show older recordings") }
+    }
 }
